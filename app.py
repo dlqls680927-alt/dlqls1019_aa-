@@ -286,6 +286,8 @@ def with_latest(df, meta):
         if day > out.index[-1]:
             out.loc[day] = [price] * 4 + [0]
             return out
+        if day == out.index[-1]:
+            raw.iloc[-1] = price
     out["Close"] *= raw.iloc[-1] / out["Close"].iloc[-1]
     return out
 
@@ -304,7 +306,7 @@ def naver_prices(code):
 
 
 def yahoo_chart(symbol):
-    """yfinance가 막혔을 때 야후 차트 주소를 직접 읽는 예비 경로. (일봉, 통화)"""
+    """yfinance가 막혔을 때 야후 차트 주소를 직접 읽는 예비 경로. (원본 일봉, 시세 정보)"""
     r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}", headers=UA, timeout=10,
                      params={"range": "1y", "interval": "1d"})
     r.raise_for_status()
@@ -314,33 +316,85 @@ def yahoo_chart(symbol):
     offset = res["meta"].get("gmtoffset", 0)
     df = pd.DataFrame({"Open": q["open"], "High": q["high"], "Low": q["low"], "Close": q["close"], "Adj Close": adj, "Volume": q["volume"]},
                       index=pd.to_datetime([t + offset for t in res["timestamp"]], unit="s"))
-    return with_latest(df, res["meta"]), res["meta"].get("currency")
+    return df, res["meta"]
 
 
-@st.cache_data(ttl=900, max_entries=200, show_spinner=False)
-def load_prices(ticker):
-    """(일봉, 통화, 출처). 실패하면 예외를 내고, 실패 결과는 저장하지 않는다."""
-    try:
-        tk = yf.Ticker(ticker)
-        raw = tk.history(period="1y", auto_adjust=False)
-        meta = tk.history_metadata or {}
+def naver_latest(code):
+    """국내 종목의 가장 최근 체결가와 시각(한국시간). 시간외 거래(20시까지)도 들어 있다."""
+    r = requests.get("https://fchart.stock.naver.com/sise.nhn", headers=UA, timeout=6,
+                     params={"symbol": code, "timeframe": "minute", "count": 3, "requestType": 0})
+    r.raise_for_status()
+    x = re.findall(r'data="([^"]+)"', r.text)[-1].split("|")
+    price = num(x[4])
+    if not price:
+        raise ValueError("최근가 없음")
+    return price, pd.to_datetime(x[0][:12], format="%Y%m%d%H%M")
+
+
+@st.cache_data(ttl=300, max_entries=200, show_spinner=False)
+def load_yahoo(ticker):
+    """(일봉, 통화, 마지막 시세의 현지 시각, 한국시간, 전날 실제 종가)"""
+    def pack(raw, meta):
         df = with_latest(raw, meta)
         if len(df) < 30:
             raise ValueError("시세가 30일보다 적음")
-        return df, meta.get("currency") or ("KRW" if is_korean(ticker) else "USD"), "Yahoo Finance"
+        before = clean_prices(raw)["Close"]
+        before = before[before.index < df.index[-1]]
+        stamp = meta.get("regularMarketTime")
+        stamp = stamp.timestamp() if hasattr(stamp, "timestamp") else num(stamp)
+        local = pd.Timestamp(stamp + (num(meta.get("gmtoffset")) or 0), unit="s") if stamp else None
+        kst = pd.Timestamp(stamp + 9 * 3600, unit="s") if stamp else None
+        return (df, meta.get("currency") or ("KRW" if is_korean(ticker) else "USD"), local, kst,
+                float(before.iloc[-1]))
+    try:
+        tk = yf.Ticker(ticker)
+        raw = tk.history(period="1y", auto_adjust=False)
+        return pack(raw, tk.history_metadata or {})
     except Exception:
+        return pack(*yahoo_chart(ticker))
+
+
+@st.cache_data(ttl=60, max_entries=200, show_spinner=False)
+def load_prices(ticker):
+    """(일봉, 통화, 출처, 덧붙일 정보). 실패하면 예외를 내고, 실패 결과는 저장하지 않는다.
+
+    국내 종목: 정규장이 끝났으면 거래소 종가를 쓰고 시간외 가격은 따로 보여 준다.
+    장중이거나 야후가 늦으면 네이버의 최근 체결가를 쓴다.
+    """
+    latest = None
+    if is_korean(ticker):
         try:
-            df, currency = yahoo_chart(ticker)
-            if len(df) >= 30:
-                return df, currency or ("KRW" if is_korean(ticker) else "USD"), "Yahoo Finance"
+            latest = naver_latest(ticker.split(".")[0])
         except Exception:
             pass
+    try:
+        df, cur, local, kst, before = load_yahoo(ticker)
+    except Exception:
         if not is_korean(ticker):
             raise
         df = clean_prices(naver_prices(ticker.split(".")[0]))
         if len(df) < 30:
             raise ValueError("시세가 30일보다 적음")
-        return df, "KRW", "네이버 금융(예비)"
+        info = {"when": latest[1] if latest else None, "label": "최근 체결가", "prev": float(df["Close"].iloc[-2])}
+        return df, "KRW", "네이버 금융", info
+    df = df.copy()
+    info = {"when": kst, "label": "최근 시세", "prev": before}
+    if latest and local is not None:
+        price, at = latest
+        closed = local.hour * 60 + local.minute >= 15 * 60 + 30
+        if at.normalize() == local.normalize() and closed:
+            info["label"] = "정규장 종가"
+            if at > local and price != df["Close"].iloc[-1]:
+                info["after"] = (price, at)
+        elif at > local:
+            if at.normalize() > df.index[-1]:
+                info["prev"] = float(df["Close"].iloc[-1])
+                df.loc[at.normalize()] = [price] * 4 + [0]
+            else:
+                df.loc[df.index[-1], "Close"] = price
+            info.update(when=at, label="최근 체결가")
+            return df, cur, "네이버 금융", info
+    return df, cur, "Yahoo Finance", info
 
 
 @st.cache_data(ttl=1800, max_entries=20, show_spinner=False)
@@ -351,7 +405,7 @@ def load_series(symbol):
     except Exception:
         s = pd.Series(dtype=float)
     if len(s) < 30:
-        s = yahoo_chart(symbol)[0]["Close"]
+        s = with_latest(*yahoo_chart(symbol))["Close"]
     if len(s) < 30:
         raise ValueError("자료 부족")
     return s
@@ -779,7 +833,7 @@ def attempt(label, fn, *args):
 with st.spinner("시세와 뉴스를 모으는 중"):
     got = attempt("주가", load_prices, ticker)
     if got:
-        prices, cur, price_source = got
+        prices, cur, price_source, price_info = got
         close = prices["Close"]
     fx = attempt("환율", load_series, "USDKRW=X")
     rate = attempt("미국 금리", load_series, "^TNX")
@@ -815,13 +869,20 @@ if problems:
 
 if result:
     if close is not None and not manual.get("price"):
-        day = (close.iloc[-1] / close.iloc[-2] - 1) * 100
-        sub = f'<span class="{tone(day)}">{signed(day)}</span> · {close.index[-1]:%Y-%m-%d} 시세 · {price_source}'
+        day = (price / price_info["prev"] - 1) * 100
+        when = f'{price_info["when"]:%m/%d %H:%M}' if price_info["when"] is not None else f"{close.index[-1]:%m/%d}"
+        sub = (f'<span class="{tone(day)}">{signed(day)}</span> · {price_info["label"]}<br>'
+               f'{when} 기준(한국시간) · {price_source}')
+        if price_info.get("after"):
+            a_price, a_when = price_info["after"]
+            sub += f'<br>시간외 포함 최근가 {esc(money(a_price, cur))} ({a_when:%m/%d %H:%M})'
         start = close.index[-1]
     else:
         sub, start = "직접 입력한 현재가", pd.Timestamp(datetime.now(KST).date())
     st.markdown(f'<div class="card quote"><div class="nm">{esc(name)} · {esc(ticker)}</div>'
                 f'<div class="px">{esc(money(price, cur))}</div><div class="nm">{sub}</div></div>', unsafe_allow_html=True)
+    if st.button("시세 새로고침", width="stretch"):
+        st.rerun()
     tb = result["table"]
 
     def kpi(label, v, sub_text, cls="", unit="%"):

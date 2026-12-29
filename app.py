@@ -358,8 +358,8 @@ def load_yahoo(ticker):
 def load_prices(ticker):
     """(일봉, 통화, 출처, 덧붙일 정보). 실패하면 예외를 내고, 실패 결과는 저장하지 않는다.
 
-    국내 종목: 정규장이 끝났으면 거래소 종가를 쓰고 시간외 가격은 따로 보여 준다.
-    장중이거나 야후가 늦으면 네이버의 최근 체결가를 쓴다.
+    국내 종목은 네이버와 같게 시간외 거래까지 포함한 최근 체결가를 쓰고, 등락률은 전날 정규장 종가와 견준다.
+    정규장이 끝난 뒤에는 그날의 정규장 종가도 따로 보여 준다.
     """
     latest = None
     if is_korean(ticker):
@@ -385,7 +385,9 @@ def load_prices(ticker):
         if at.normalize() == local.normalize() and closed:
             info["label"] = "정규장 종가"
             if at > local and price != df["Close"].iloc[-1]:
-                info["after"] = (price, at)
+                info.update(when=at, label="시간외 포함 최근가", official=(float(df["Close"].iloc[-1]), local))
+                df.loc[df.index[-1], "Close"] = price
+                return df, cur, "네이버 금융", info
         elif at > local:
             if at.normalize() > df.index[-1]:
                 info["prev"] = float(df["Close"].iloc[-1])
@@ -873,9 +875,10 @@ if result:
         when = f'{price_info["when"]:%m/%d %H:%M}' if price_info["when"] is not None else f"{close.index[-1]:%m/%d}"
         sub = (f'<span class="{tone(day)}">{signed(day)}</span> · {price_info["label"]}<br>'
                f'{when} 기준(한국시간) · {price_source}')
-        if price_info.get("after"):
-            a_price, a_when = price_info["after"]
-            sub += f'<br>시간외 포함 최근가 {esc(money(a_price, cur))} ({a_when:%m/%d %H:%M})'
+        if price_info.get("official"):
+            o_price, o_when = price_info["official"]
+            o_day = (o_price / price_info["prev"] - 1) * 100
+            sub += f'<br>정규장 종가 {esc(money(o_price, cur))} ({o_day:+.2f}%, {o_when:%m/%d %H:%M})'
         start = close.index[-1]
     else:
         sub, start = "직접 입력한 현재가", pd.Timestamp(datetime.now(KST).date())

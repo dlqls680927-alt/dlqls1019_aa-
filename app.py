@@ -138,12 +138,16 @@ button[role="tab"],[data-testid="stTab"]{min-height:46px;touch-action:manipulati
 .quote .nm{color:#9ca3af;font-size:.9rem;word-break:keep-all;overflow-wrap:anywhere}
 .quote .px{font-size:1.75rem;font-weight:700;line-height:1.3}
 .kpis{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:.5rem}
-.kpis .wide{grid-column:1/-1}
 .kpis .lb{color:#9ca3af;font-size:.84rem}
-.kpis .vl{font-size:1.5rem;font-weight:700;line-height:1.4}
+.kpis .vl{font-size:clamp(1.15rem,5.6vw,1.5rem);white-space:nowrap;font-weight:700;line-height:1.4}
 .kpis .sb{color:#9ca3af;font-size:.8rem;line-height:1.5}
 .up{color:#10b981}.down{color:#f43f5e}.flat{color:#e5e7eb}
-@media(min-width:640px){.kpis{grid-template-columns:repeat(3,1fr)}.kpis .wide{grid-column:auto}}
+.hits{width:100%;border-collapse:collapse;font-size:.95rem;margin:0!important}
+.hits th,.hits td{border:0!important;white-space:nowrap}
+.hits th{color:#9ca3af;font-weight:500;font-size:.8rem;text-align:right!important;padding:4px 0 8px 6px!important;vertical-align:bottom}
+.hits td{text-align:right!important;padding:10px 0 10px 6px!important;border-top:1px solid #1f2937!important;font-variant-numeric:tabular-nums}
+.hits th:first-child,.hits td:first-child{text-align:left!important;padding-left:0!important}
+.hits .why{display:block;color:#9ca3af;font-size:.78rem}
 </style>""", unsafe_allow_html=True)
 
 
@@ -765,8 +769,123 @@ def simulate(price, vol, scores, weights, macro, fin, week=WEEK, month=MONTH):
     def pct(days, d=drift):
         return (math.exp(d * days) - 1) * 100
     fin_effect = pct(month) - pct(month, drift - parts["재무 보정"] / month)
-    return {"table": table, "week": pct(week), "month": pct(month), "fin": fin_effect,
+    return {"table": table, "day": pct(1), "week": pct(week), "month": pct(month), "fin": fin_effect,
             "parts": {k: v * 100 for k, v in parts.items()}}
+
+
+# ───────────────────────── 7-2. 과거 적중률 ─────────────────────────
+def upbit_history(symbol, pages=5):
+    """업비트 일봉을 200일씩 이어 받는다 (최대 1,000일)."""
+    out, to = [], None
+    for _ in range(pages):
+        r = requests.get("https://api.upbit.com/v1/candles/days", headers=UA, timeout=10,
+                         params={"market": f"KRW-{symbol}", "count": 200, **({"to": to} if to else {})})
+        r.raise_for_status()
+        rows = r.json()
+        out += rows
+        if len(rows) < 200:
+            break
+        to = rows[-1]["candle_date_time_utc"] + "Z"
+        time.sleep(0.12)
+    s = pd.Series([c["trade_price"] for c in out], index=pd.to_datetime([c["candle_date_time_utc"] for c in out]))
+    return s[~s.index.duplicated()].sort_index().astype(float)
+
+
+@st.cache_data(ttl=43200, max_entries=100, show_spinner=False)
+def load_history(symbol):
+    """과거 검사용 긴 종가. 아직 끝나지 않은 마지막 날은 뺀다."""
+    if is_coin(symbol) and symbol.endswith("-KRW"):
+        s = upbit_history(symbol[:-4])
+    else:
+        raw = yf.Ticker(symbol).history(period="5y", auto_adjust=True)
+        s = clean_prices(raw)["Close"]
+    if len(s) < 2:
+        raise ValueError("과거 자료 없음")
+    return s.iloc[:-1]
+
+
+def score_history(close, fx=None, index=None, rate=None):
+    """위의 점수 계산을 과거 모든 날에 똑같이 적용한다. 각 날의 값은 그날까지의 자료만 쓴다.
+
+    환율과 미국 금리는 국내 장이 끝난 뒤에 정해지므로 하루 전 값을 쓴다.
+    """
+    lr = np.log(close).diff()
+    vol = (0.5 * lr.ewm(span=30).std() + 0.5 * lr.rolling(120, min_periods=30).std()).clip(0.0005, 0.25)
+    out = pd.DataFrame({"vol": vol})
+    raw = [np.log(close / close.shift(n)) / (vol * math.sqrt(n)) for n in (20, 60)]
+    out["trend"] = np.tanh((raw[0] + raw[1]) / 2 * 0.7)
+    d = close.diff()
+    gain = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-d.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = (100 * gain / (gain + loss)).fillna(50)
+    macd = close.ewm(span=12).mean() - close.ewm(span=26).mean()
+    hist = macd - macd.ewm(span=9).mean()
+    sd = close.rolling(20).std().replace(0, np.nan).fillna(close * 0.001)
+    z = (close - close.rolling(20).mean()) / sd
+    out["tech"] = (((50 - rsi) / 30).clip(-1, 1) + np.tanh(hist / (sd * 0.3)) + (-z / 2).clip(-1, 1)) / 3
+    if fx is not None:
+        both = np.log(pd.concat([close, fx.shift(1)], axis=1, join="inner").dropna()).diff().dropna()
+        a, b = both.iloc[:, 0], both.iloc[:, 1]
+        beta = (a.rolling(120, min_periods=30).cov(b) / b.rolling(120, min_periods=30).var()).clip(-3, 3)
+        change = np.log(fx / fx.shift(20)).shift(1).reindex(close.index, method="ffill")
+        out["fx"] = np.tanh(beta.reindex(close.index, method="ffill") * change / 0.03)
+    parts = []
+    if index is not None:
+        parts.append((0.7, np.tanh((index / index.rolling(60).mean() - 1) / 0.04)))
+    if rate is not None:
+        parts.append((0.3, -np.tanh((rate - rate.shift(20)) / 0.4).shift(1)))
+    if parts:
+        total = sum(w for w, _ in parts)
+        out["regime"] = sum(w * p.reindex(close.index, method="ffill") for w, p in parts) / total
+    return out
+
+
+@st.cache_data(ttl=43200, max_entries=100, show_spinner=False)
+def load_score_history(ticker, index_symbol):
+    def side(symbol):
+        try:
+            return load_history(symbol)
+        except Exception:
+            return None
+    close = load_history(ticker)
+    return close, score_history(close, side("USDKRW=X"), side(index_symbol), side("^TNX"))
+
+
+def backtest(close, scores, weights, horizons, month):
+    """기간마다 방향 적중률, 80% 범위 적중률, 평균 오차. 뉴스·재무·거시 버튼은 과거 자료가 없어 뺀다."""
+    total = sum(weights.values())
+    used = [k for k in ("trend", "fx", "regime", "tech") if k in scores and weights[k] > 0]
+    if not total or not used:
+        return []
+    ready = scores[["vol", "trend", "tech"]].notna().all(axis=1)
+    combined = sum(scores[k].fillna(0) * weights[k] for k in used) / total
+    rows = []
+    for name, h in horizons:
+        actual = np.log(close.shift(-h) / close)
+        ok = ready & actual.notna()
+        a, vol = actual[ok], scores["vol"][ok]
+        center = combined[ok] * TILT * vol / math.sqrt(month) * h
+        n = len(a)
+        moved = (a != 0) & (center != 0)
+        if n < 100 or n / h < 5 or not moved.any():
+            continue
+        hit = float((np.sign(a[moved]) == np.sign(center[moved])).mean())
+        up = float((a[moved] > 0).mean())
+        rows.append({"name": name, "n": n, "hit": hit * 100, "up": up * 100,
+                     "band": float(((a - center).abs() <= 1.2816 * vol * math.sqrt(h)).mean()) * 100,
+                     "miss": float((np.exp(a - center) - 1).abs().mean()) * 100,
+                     # 기간이 겹치는 표본은 서로 비슷하므로, 겹치지 않는 개수로 우연의 폭을 잡는다
+                     "luck": 196 * math.sqrt(0.25 / (n / h))})
+    return rows
+
+
+def verdict(row):
+    best_simple = max(row["up"], 100 - row["up"], 50)
+    if row["hit"] - best_simple > row["luck"]:
+        return "우연보다 높음"
+    if 50 - row["hit"] > row["luck"]:
+        return "우연보다 낮음"
+    return "우연 수준"
 
 
 # ───────────────────────── 8. 차트 ─────────────────────────
@@ -1001,11 +1120,13 @@ if result:
     fin_text = ("코인은 해당 없음" if coin else "연동 꺼짐" if not use_fin else "재무 자료 없음" if fin_score is None
                 else f"재무 점수 {fin_score * 100:+.0f}점 · 1개월 예상에 포함됨")
     st.markdown('<div class="kpis">'
+                + kpi("1일 예상", result["day"], f'{esc(money(tb["중심"][1], cur))}<br>80% 범위 '
+                      f'{esc(money(tb["하단80"][1], cur))} ~ {esc(money(tb["상단80"][1], cur))}')
                 + kpi("1주 예상", result["week"], f'{esc(money(tb["중심"][week], cur))}<br>80% 범위 '
                       f'{esc(money(tb["하단80"][week], cur))} ~ {esc(money(tb["상단80"][week], cur))}')
                 + kpi("1개월 예상", result["month"], f'{esc(money(tb["중심"][month], cur))}<br>80% 범위 '
                       f'{esc(money(tb["하단80"][month], cur))} ~ {esc(money(tb["상단80"][month], cur))}')
-                + kpi("재무 보정", result["fin"], fin_text, "wide", "%p") + "</div>", unsafe_allow_html=True)
+                + kpi("재무 보정", result["fin"], fin_text, "", "%p") + "</div>", unsafe_allow_html=True)
 
     if coin and close is not None and len(close) < 60:
         st.warning(f"상장한 지 얼마 안 돼 자료가 {len(close)}일치뿐입니다. 예상과 범위를 특히 믿기 어렵습니다.")
@@ -1018,6 +1139,25 @@ if result:
     st.subheader("무엇이 움직였나", anchor=False)
     show_chart(contribution_chart(result["parts"]), "contrib")
     st.caption("1개월 중심값을 각 변수가 몇 %p 움직였는지입니다. 복리 때문에 합이 1개월 예상과 조금 다를 수 있습니다.")
+    st.subheader("과거에는 얼마나 맞았나", anchor=False)
+    try:
+        with st.spinner("지난 자료로 적중률을 재는 중"):
+            past, past_scores = load_score_history(ticker, "^KS11" if korean else "^GSPC")
+        tested = backtest(past, past_scores, weights, [("1일", 1), ("1주", week), ("1개월", month)], month)
+    except Exception:
+        tested = None
+    if tested:
+        body = "".join(f'<tr><td>{t["name"]}<span class="why">{verdict(t)}</span></td><td>{t["hit"]:.0f}%</td>'
+                       f'<td>{t["up"]:.0f}%</td><td>{t["band"]:.0f}%</td><td>{t["miss"]:.1f}%</td></tr>' for t in tested)
+        st.markdown('<div class="card"><table class="hits"><tr><th>기간</th><th>방향<br>적중</th><th>오른<br>비율</th>'
+                    f'<th>범위<br>적중</th><th>평균<br>오차</th></tr>{body}</table></div>', unsafe_allow_html=True)
+        st.caption(f"{past.index[0]:%Y-%m}부터 {past.index[-1]:%Y-%m}까지 날마다 지금 가중치로 예측했다고 치고 실제와 견준 결과입니다. "
+                   "뉴스·재무·거시 버튼은 과거 자료가 없어 뺐습니다. 방향 적중은 50%가 동전 던지기이고, "
+                   "오른 비율은 실제로 오른 날의 비율입니다. 범위 적중은 80%에 가까울수록 좋습니다. 과거에 맞았다고 앞으로도 맞는 것은 아닙니다.")
+    elif tested is None:
+        st.info("과거 자료를 받지 못해 적중률을 재지 못했습니다. 잠시 뒤 다시 열어 보세요.")
+    else:
+        st.info("과거 자료가 짧거나 가중치가 모두 0이라 적중률을 잴 수 없습니다.")
     with st.expander("숫자로 보기 · 계산 방법"):
         st.dataframe(pd.DataFrame([{"변수": FACTORS[k], "점수(-100~100)": round(scores[k] * 100) if scores.get(k)
                                     is not None else None, "가중치": weights[k],
@@ -1079,7 +1219,7 @@ with tab_log:
         ss["log"].append({
             "시각": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"), "종목": name, "티커": ticker, "모델": mode,
             "거시 환경": macro_name, "재무 연동": "ON" if use_fin else "OFF", "현재가": round(price, digits), "통화": cur,
-            "1주 예상(%)": round(result["week"], 2), "1개월 예상(%)": round(result["month"], 2),
+            "1일 예상(%)": round(result["day"], 2), "1주 예상(%)": round(result["week"], 2), "1개월 예상(%)": round(result["month"], 2),
             "재무 보정(%p)": round(result["fin"], 2), "1개월 하단80": round(float(tb["하단80"][month]), digits),
             "1개월 상단80": round(float(tb["상단80"][month]), digits),
             **{f"가중치 {FACTORS[k]}": weights[k] for k in FACTORS}, "못 받은 자료": " / ".join(problems)})

@@ -18,6 +18,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 import feedparser
 import numpy as np
@@ -26,14 +27,19 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 import yfinance as yf
+from plotly.subplots import make_subplots
+
+from engine import (SIGNALS, PATTERNS, UA, add_ratios, analyze, candle_vol, clean_prices, daily_candles, decide,
+                    financial_score, find_patterns, market_of, num, outlook, stop_gap, upbit_daily, yahoo_financials)
 
 st.set_page_config(page_title="AI 주식 시뮬레이터", page_icon="📈",
                    layout="centered", initial_sidebar_state="collapsed")
 
 # ───────────────────────── 1. 설정값 ─────────────────────────
 KST = timezone(timedelta(hours=9))
-UA = {"User-Agent": "Mozilla/5.0 (compatible; StockSimulator/1.0)"}
-UP, DOWN, BLUE = "#10b981", "#f43f5e", "#60a5fa"
+RECORDS = "https://raw.githubusercontent.com/dlqls680927-alt/dlqls1019_aa-/records/track.csv"   # 매일 쌓이는 성적표
+UP, DOWN, BLUE = "#f04452", "#3b82f6", "#a78bfa"   # 국내 방식: 오름 빨강, 내림 파랑
+MA_COLORS = {5: "#199e70", 20: "#9085e9", 60: "#c98500", 120: "#d55181"}
 INK, MUTED, GRID, CARD = "#e5e7eb", "#9ca3af", "#1f2937", "#111827"
 
 WEEK, MONTH = 5, 21          # 거래일 기준 1주, 1개월
@@ -141,7 +147,25 @@ button[role="tab"],[data-testid="stTab"]{min-height:46px;touch-action:manipulati
 .kpis .lb{color:#9ca3af;font-size:.84rem}
 .kpis .vl{font-size:clamp(1.15rem,5.6vw,1.5rem);white-space:nowrap;font-weight:700;line-height:1.4}
 .kpis .sb{color:#9ca3af;font-size:.8rem;line-height:1.5}
-.up{color:#10b981}.down{color:#f43f5e}.flat{color:#e5e7eb}
+.up{color:#ff5b68}.down{color:#60a5fa}.flat{color:#e5e7eb}.warn{color:#fbbf24}
+.lb{color:#9ca3af;font-size:.84rem}
+.sg{font-size:1.75rem;font-weight:700;line-height:1.35}
+.say{font-size:.95rem;margin:.1rem 0 .3rem}
+.verdict{border-width:2px;margin:.3rem 0 .4rem}
+.verdict.buy{border-color:#f04452}.verdict.buy .sg{color:#ff5b68}
+.verdict.wait{border-color:#d97706}.verdict.wait .sg{color:#fbbf24}
+.verdict.avoid{border-color:#3b82f6}.verdict.avoid .sg{color:#60a5fa}
+.verdict.none{border-color:#4b5563}
+.verdict ul{list-style:none;margin:.5rem 0;padding:0}.verdict li{margin:.35rem 0;padding:0;font-size:.93rem;line-height:1.5;word-break:keep-all;overflow-wrap:anywhere}
+.proof{color:#9ca3af;font-size:.84rem;border-top:1px solid #1f2937;padding-top:.5rem;line-height:1.55;word-break:keep-all}
+.proof b{color:#e5e7eb}
+.pr{display:block;font-size:.82rem;line-height:1.6}
+.odds td{font-size:.86rem;padding-left:4px!important}
+@media(max-width:374px){.card:has(.odds){padding:12px 10px}.odds td{font-size:.76rem;padding-left:3px!important}.pr{font-size:.74rem}}
+.stop{margin-bottom:10px}
+.pat{margin-bottom:8px;font-size:.92rem;line-height:1.65;word-break:keep-all}.tag{color:#93c5fd;font-size:.84rem}
+.notes p{margin:.3rem 0 .5rem;font-size:.95rem;line-height:1.6;word-break:keep-all}
+.st-key-mine{background:#111827;border-radius:16px}
 .hits{width:100%;border-collapse:collapse;font-size:.95rem;margin:0!important}
 .hits th,.hits td{border:0!important;white-space:nowrap}
 .hits th{color:#9ca3af;font-weight:500;font-size:.8rem;text-align:right!important;padding:4px 0 8px 6px!important;vertical-align:bottom}
@@ -158,15 +182,6 @@ def secret(name, default=""):
         return str(st.secrets.get(name, default)).strip()
     except Exception:
         return default
-
-
-def num(x):
-    """숫자로 바꾸고, 안 되면 None."""
-    try:
-        v = float(str(x).replace(",", ""))
-        return v if math.isfinite(v) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def clip(x, lo=-1.0, hi=1.0):
@@ -324,13 +339,6 @@ def find_stocks(query):
 
 
 # ───────────────────────── 5. 시세·재무 ─────────────────────────
-def clean_prices(df):
-    df = df[["Open", "High", "Low", "Close", "Volume"]].apply(pd.to_numeric, errors="coerce")
-    df.index = pd.DatetimeIndex([pd.Timestamp(i).tz_localize(None).normalize() for i in df.index])
-    df = df[df["Close"] > 0]
-    return df[~df.index.duplicated(keep="last")].sort_index()
-
-
 def with_latest(df, meta):
     """배당 조정 시세의 끝을 실제 시세에 맞추고, 비어 있는 마지막 날을 현재가로 채운다."""
     adj = df["Adj Close"] if "Adj Close" in df else df["Close"]
@@ -413,6 +421,16 @@ def load_yahoo(ticker):
         return pack(*yahoo_chart(ticker))
 
 
+@st.cache_data(ttl=8, max_entries=300, show_spinner=False)
+def upbit_now(symbol):
+    """업비트 현재가, 기준가, 체결 시각(한국시간). 여러 명이 봐도 8초에 한 번만 묻는다."""
+    r = requests.get("https://api.upbit.com/v1/ticker", params={"markets": f"KRW-{symbol}"}, headers=UA, timeout=6)
+    r.raise_for_status()
+    t = r.json()[0]
+    return (float(t["trade_price"]), float(t["prev_closing_price"]),
+            pd.Timestamp(t["trade_timestamp"] / 1000 + 9 * 3600, unit="s"))
+
+
 def upbit_prices(symbol):
     """업비트 원화 시세. 하루는 업비트와 같이 오전 9시(한국시간)에 바뀐다."""
     base, market = "https://api.upbit.com/v1", f"KRW-{symbol}"
@@ -425,12 +443,9 @@ def upbit_prices(symbol):
         index=pd.to_datetime([c["candle_date_time_utc"] for c in rows])))
     if len(df) < 10:                                  # 새로 상장한 코인도 열리게 기준을 낮춘다
         raise ValueError("시세가 10일보다 적음")
-    r = requests.get(f"{base}/ticker", params={"markets": market}, headers=UA, timeout=10)
-    r.raise_for_status()
-    t = r.json()[0]
-    df.loc[df.index[-1], "Close"] = float(t["trade_price"])
-    when = pd.Timestamp(t["trade_timestamp"] / 1000 + 9 * 3600, unit="s")
-    return df, "KRW", "업비트", {"when": when, "label": "오전 9시 대비", "prev": float(t["prev_closing_price"])}
+    now, prev, when = upbit_now(symbol)
+    df.loc[df.index[-1], "Close"] = now
+    return df, "KRW", "업비트", {"when": when, "label": "오전 9시 대비", "prev": prev}
 
 
 @st.cache_data(ttl=60, max_entries=200, show_spinner=False)
@@ -498,40 +513,6 @@ def load_series(symbol):
     return s
 
 
-def row_of(df, *names):
-    for n in names:
-        if df is not None and n in df.index:
-            return df.loc[n]
-    return pd.Series(dtype=float)
-
-
-def yahoo_financials(ticker):
-    tk = yf.Ticker(ticker)
-    try:
-        info = tk.info or {}
-    except Exception:
-        info = {}
-    try:
-        inc, bal = tk.income_stmt, tk.balance_sheet
-    except Exception:
-        inc, bal = None, None
-    lines = {
-        "매출액": row_of(inc, "Total Revenue", "Operating Revenue"),
-        "영업이익": row_of(inc, "Operating Income", "EBIT"),
-        "순이익": row_of(inc, "Net Income Common Stockholders", "Net Income"),
-        "부채총계": row_of(bal, "Total Liabilities Net Minority Interest"),
-        "자본총계": row_of(bal, "Stockholders Equity", "Common Stock Equity"),
-    }
-    years = sorted({pd.Timestamp(d).year for s in lines.values() for d in s.dropna().index}, reverse=True)[:3]
-    table = {}
-    for y in years:
-        table[y] = {k: next((num(v) for d, v in s.items() if pd.Timestamp(d).year == y and num(v) is not None), None)
-                    for k, s in lines.items()}
-    ratios = {"PER": num(info.get("trailingPE")), "PBR": num(info.get("priceToBook"))}
-    return {"table": table, "ratios": ratios, "currency": info.get("financialCurrency") or info.get("currency"),
-            "financial_sector": info.get("sector") == "Financial Services"}
-
-
 @st.cache_data(ttl=604800, show_spinner=False)
 def dart_codes(_key):
     r = requests.get("https://opendart.fss.or.kr/api/corpCode.xml", params={"crtfc_key": _key}, timeout=25)
@@ -580,38 +561,7 @@ def load_financials(ticker, use_dart):
                 fin.update(table=table, currency="KRW", source="OpenDART")
         except Exception:
             fin["note"] = "OpenDART에서 받지 못해 야후 자료를 썼습니다."
-    r, t = fin["ratios"], fin["table"]
-    years = sorted(t, reverse=True)
-    if years:
-        now = t[years[0]]
-        prev = t.get(years[0] - 1, {})
-
-        def ratio(a, b):
-            return a / b * 100 if a is not None and b is not None and b > 0 else None
-        r["ROE"] = ratio(now.get("순이익"), now.get("자본총계"))
-        r["영업이익률"] = ratio(now.get("영업이익"), now.get("매출액"))
-        r["부채비율"] = ratio(now.get("부채총계"), now.get("자본총계"))
-        growth = ratio(now.get("매출액"), prev.get("매출액"))
-        r["매출성장률"] = growth - 100 if growth is not None else None
-    if not any(v is not None for v in r.values()):
-        raise ValueError("재무 자료 없음")   # 빈 결과를 6시간 동안 저장하지 않게 한다
-    return fin
-
-
-def financial_score(r, financial_sector=False):
-    """지표마다 -1~+1로 바꿔 평균. 기준점은 일반적인 눈금이며 업종별 차이는 반영하지 않는다."""
-    rules = {
-        "ROE": lambda v: math.tanh((v - 8) / 10),
-        "영업이익률": lambda v: math.tanh((v - 7) / 12),
-        "매출성장률": lambda v: math.tanh((v - 3) / 15),
-        "부채비율": lambda v: math.tanh((120 - v) / 100),
-        "PER": lambda v: math.tanh((18 - v) / 15) if v > 0 else -0.5,
-        "PBR": lambda v: math.tanh((2 - v) / 3),
-    }
-    if financial_sector:             # 은행·보험은 예금과 보험부채 때문에 부채비율이 원래 높다
-        rules.pop("부채비율")
-    parts = {k: f(r[k]) for k, f in rules.items() if r.get(k) is not None}
-    return (float(np.mean(list(parts.values()))) if parts else None), parts
+    return add_ratios(fin)      # 빈 결과면 예외를 내서 6시간 동안 저장되지 않게 한다
 
 
 # ───────────────────────── 6. 뉴스 감성 ─────────────────────────
@@ -774,28 +724,11 @@ def simulate(price, vol, scores, weights, macro, fin, week=WEEK, month=MONTH):
 
 
 # ───────────────────────── 7-2. 과거 적중률 ─────────────────────────
-def upbit_history(symbol, pages=5):
-    """업비트 일봉을 200일씩 이어 받는다 (최대 1,000일)."""
-    out, to = [], None
-    for _ in range(pages):
-        r = requests.get("https://api.upbit.com/v1/candles/days", headers=UA, timeout=10,
-                         params={"market": f"KRW-{symbol}", "count": 200, **({"to": to} if to else {})})
-        r.raise_for_status()
-        rows = r.json()
-        out += rows
-        if len(rows) < 200:
-            break
-        to = rows[-1]["candle_date_time_utc"] + "Z"
-        time.sleep(0.12)
-    s = pd.Series([c["trade_price"] for c in out], index=pd.to_datetime([c["candle_date_time_utc"] for c in out]))
-    return s[~s.index.duplicated()].sort_index().astype(float)
-
-
 @st.cache_data(ttl=43200, max_entries=100, show_spinner=False)
 def load_history(symbol):
     """과거 검사용 긴 종가. 아직 끝나지 않은 마지막 날은 뺀다."""
     if is_coin(symbol) and symbol.endswith("-KRW"):
-        s = upbit_history(symbol[:-4])
+        s = clean_prices(upbit_daily(symbol[:-4]))["Close"].astype(float)
     else:
         raw = yf.Ticker(symbol).history(period="5y", auto_adjust=True)
         s = clean_prices(raw)["Close"]
@@ -888,6 +821,29 @@ def verdict(row):
     return "우연 수준"
 
 
+# ───────────────────────── 7-3. 캔들과 성적표 자료 ─────────────────────────
+@st.cache_data(ttl=60, max_entries=100, show_spinner=False)
+def load_candles(ticker):
+    return daily_candles(ticker)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_records():
+    r = requests.get(RECORDS, headers=UA, timeout=8)
+    if r.status_code == 404:
+        return pd.DataFrame()
+    r.raise_for_status()
+    return pd.read_csv(io.StringIO(r.text), dtype={"ticker": str})
+
+
+def bar_open(market, day):
+    """마지막 봉이 아직 끝나지 않았는지."""
+    if market == "C":
+        return day.date() == datetime.now(timezone.utc).date()
+    now = datetime.now(KST) if market == "K" else datetime.now(ZoneInfo("America/New_York"))
+    return day.date() == now.date() and now.hour * 60 + now.minute < (15 * 60 + 30 if market == "K" else 16 * 60)
+
+
 # ───────────────────────── 8. 차트 ─────────────────────────
 def base_layout(fig, height):
     fig.update_layout(height=height, margin=dict(l=4, r=8, t=8, b=4), paper_bgcolor=CARD, plot_bgcolor=CARD,
@@ -899,13 +855,61 @@ def base_layout(fig, height):
     return fig
 
 
+def candle_chart(d, unit, bars, cur, lines=()):
+    """양봉·음봉, 이동평균선, 거래량. 쉬는 날은 빈칸 없이 붙인다. lines = (가격, 이름, 색)"""
+    if unit != "일봉":
+        rule = "W-SUN" if unit == "주봉" else "ME"
+        last = d.index.to_series().resample(rule).last()
+        d = d.resample(rule).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+        d = d.set_axis(pd.DatetimeIndex(last)).dropna()
+    averages = {n: d["Close"].rolling(n).mean().tail(bars) for n in MA_COLORS}
+    d = d.tail(bars)
+    x = [f"{t:%y.%m.%d}" if unit != "월봉" else f"{t:%y.%m}" for t in d.index]
+    fmt = f",.{decimals(float(d['Close'].iloc[-1]), cur)}f"
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.77, 0.23], vertical_spacing=0.03)
+    fig.add_candlestick(x=x, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], row=1, col=1,
+                        increasing=dict(line=dict(color=UP, width=1), fillcolor=UP),
+                        decreasing=dict(line=dict(color=DOWN, width=1), fillcolor=DOWN), hoverinfo="skip", showlegend=False)
+    change = d["Close"].pct_change().fillna(0) * 100
+    fig.add_scatter(x=x, y=d["Close"], mode="markers", marker=dict(size=14, opacity=0), showlegend=False, name="",
+                    customdata=np.stack([d["Open"], d["High"], d["Low"], change, d["Volume"]], axis=1), row=1, col=1,
+                    hovertemplate=f"시가 %{{customdata[0]:{fmt}}}<br>고가 %{{customdata[1]:{fmt}}}<br>저가 %{{customdata[2]:{fmt}}}"
+                                  f"<br>종가 %{{y:{fmt}}} (%{{customdata[3]:+.2f}}%)<br>거래량 %{{customdata[4]:,.0f}}<extra></extra>")
+    for n, m in averages.items():
+        if m.notna().any():
+            fig.add_scatter(x=x, y=m, mode="lines", name=f"{n}{unit[0]}선", line=dict(color=MA_COLORS[n], width=1.4),
+                            hoverinfo="skip", row=1, col=1)
+    fig.add_bar(x=x, y=d["Volume"], marker_color=[UP if c >= o else DOWN for o, c in zip(d["Open"], d["Close"])],
+                hoverinfo="skip", showlegend=False, row=2, col=1)
+    lo, hi = float(d["Low"].min()), float(d["High"].max())
+    pad = (hi - lo) * 0.08 or hi * 0.01
+    shown = [q for q in lines if lo - pad * 5 <= q[0] <= hi + pad * 5]
+    lo, hi = min([lo] + [q[0] for q in shown]) - pad, max([hi] + [q[0] for q in shown]) + pad
+    base_layout(fig, 430)
+    for value, label, color in shown:
+        fig.add_hline(y=value, line=dict(color=color, width=1.2, dash="dash"), row=1, col=1)
+        fig.add_annotation(x=0, xref="x domain", xanchor="left", y=value, yanchor="bottom", showarrow=False, row=1, col=1,
+                           text=f"{label} {value:{fmt}}", font=dict(color=INK, size=11), bgcolor="rgba(17,24,39,.8)")
+    for column, pick, word, side in (("High", "idxmax", "최고", -16), ("Low", "idxmin", "최저", 16)):
+        at = d.index.get_loc(getattr(d[column], pick)())
+        fig.add_annotation(x=at, y=float(d[column].iloc[at]), text=f"{word} {d[column].iloc[at]:{fmt}}", ax=0, ay=side,
+                           xanchor="left" if at < len(d) * 0.25 else "right" if at > len(d) * 0.75 else "center",
+                           arrowcolor=MUTED, arrowwidth=1, arrowhead=0, font=dict(color=INK, size=11), row=1, col=1)
+    fig.update_layout(xaxis_rangeslider_visible=False, bargap=0.25, hovermode="x")
+    fig.update_xaxes(type="category", nticks=5, tickangle=0, showspikes=True, spikemode="across", spikethickness=1,
+                     spikecolor=MUTED, spikedash="dot")
+    fig.update_yaxes(side="right", tickformat=fmt, range=[lo, hi], row=1, col=1)
+    fig.update_yaxes(side="right", showticklabels=False, showgrid=False, row=2, col=1)
+    return fig
+
+
 def forecast_chart(close, table, dates, cur):
     fmt = f",.{decimals(float(table['중심'].iloc[0]), cur)}f"
     fig = go.Figure()
     for lo, hi, a, label in (("하단95", "상단95", 0.13, "95% 범위"), ("하단80", "상단80", 0.24, "80% 범위")):
         fig.add_scatter(x=dates, y=table[hi], mode="lines", line_width=0, showlegend=False, hoverinfo="skip")
         fig.add_scatter(x=dates, y=table[lo], mode="lines", line_width=0, fill="tonexty", name=label,
-                        fillcolor=f"rgba(96,165,250,{a})", customdata=table[hi],
+                        fillcolor=f"rgba(167,139,250,{a})", customdata=table[hi],
                         hovertemplate=f"%{{y:{fmt}}} ~ %{{customdata:{fmt}}}")
     if close is not None:
         past = close.tail(60)
@@ -978,7 +982,7 @@ def apply_preset(name):
 
 
 st.markdown('<div class="hero"><h1>📈 AI 주식 시뮬레이터</h1>'
-            '<p>주식과 가상화폐의 시세·환율·뉴스를 묶어 1개월 범위를 그려 봅니다. 투자 권유가 아닙니다.</p></div>',
+            '<p>재무와 차트로 살지 말지, 어디서 손절할지 살펴봅니다. 투자 권유가 아닙니다.</p></div>',
             unsafe_allow_html=True)
 
 with st.form("search", border=False):
@@ -1013,29 +1017,8 @@ ticker, name = ss["ticker"], ss["name"]
 korean, coin = is_korean(ticker), is_coin(ticker)
 week, month, year = (COIN_WEEK, COIN_MONTH, 365) if coin else (WEEK, MONTH, 252)
 
-mode = st.segmented_control("모델", ["표준형", "나만의 모델"], default=None if "mode" in ss else "표준형",
-                            key="mode", width="stretch") or "표준형"
-st.caption("빠른 프리셋 (누르면 나만의 모델에 채워집니다)")
-for row in (list(PRESETS)[:2], list(PRESETS)[2:]):
-    with st.container(horizontal=True):
-        for p in row:
-            st.button(p, key="preset_" + p, on_click=apply_preset, args=(p,), width="stretch")
-if mode == "나만의 모델":
-    with st.container(border=True, key="weights"):
-        for k, label in FACTORS.items():
-            st.slider(label, 0, 100, step=5, key="w_" + k)
-        st.caption("합이 100이 아니어도 됩니다. 비율로 바꿔 계산합니다.")
-    weights = {k: ss["w_" + k] for k in FACTORS}
-    if not sum(weights.values()):
-        st.info("슬라이더가 모두 0이라 다섯 변수는 반영되지 않습니다.")
-else:
-    weights = STANDARD
-    st.caption("표준형 가중치: " + " · ".join(f"{FACTORS[k]} {v}" for k, v in STANDARD.items()))
-
-macro_name = st.segmented_control("거시 환경", list(MACRO), default="중립", key="macro", width="stretch") or "중립"
 if coin:
     use_fin = False
-    st.caption("코인은 재무제표가 없어 재무 보정 없이 계산합니다.")
 else:
     ss["use_fin"] = ss.get("use_fin", True)           # 코인을 보고 돌아와도 스위치가 그대로 남게 한다
     use_fin = st.toggle("재무제표 연동", key="use_fin")
@@ -1084,10 +1067,17 @@ if close is not None:
         scores["fx"], fx_beta, fx_change = fx_score(close, fx)
 scores["regime"] = regime_score(index, rate)
 
-result = simulate(price, vol, scores, weights, MACRO[macro_name], fin_score, week, month) if price and vol else None
-
-if result and coin:
-    result["parts"].pop("재무 보정")
+market = market_of(ticker)
+try:
+    candles = load_candles(ticker)
+except Exception:                                     # 긴 일봉이 막히면 위에서 받은 1년 시세로 그린다
+    candles = prices[(prices[["Open", "High", "Low"]] > 0).all(axis=1)] if close is not None else None
+if candles is not None and len(candles) < 10:
+    candles = None
+chart = analyze(candles) if candles is not None else None
+if candles is not None and not manual.get("vol"):
+    vol = candle_vol(candles["Close"])
+signal = decide(market, fin_score, chart)
 
 # ───────────────────────── 11. 화면: 결과 ─────────────────────────
 if problems:
@@ -1095,7 +1085,7 @@ if problems:
     if st.button("다시 불러오기", width="stretch"):
         st.rerun()
 
-if result:
+if price and vol:
     if close is not None and not manual.get("price"):
         day = (price / price_info["prev"] - 1) * 100
         when = f'{price_info["when"]:%m/%d %H:%M}' if price_info["when"] is not None else f"{close.index[-1]:%m/%d}"
@@ -1108,73 +1098,180 @@ if result:
         start = close.index[-1]
     else:
         sub, start = "직접 입력한 현재가", pd.Timestamp(datetime.now(KST).date())
-    st.markdown(f'<div class="card quote"><div class="nm">{esc(name)} · {esc(ticker)}</div>'
-                f'<div class="px">{esc(money(price, cur))}</div><div class="nm">{sub}</div></div>', unsafe_allow_html=True)
-    if st.button("시세 새로고침", width="stretch"):
-        st.rerun()
-    tb = result["table"]
 
-    def kpi(label, v, sub_text, cls="", unit="%"):
-        return (f'<div class="card {cls}"><div class="lb">{label}</div>'
-                f'<div class="vl {tone(v)}">{signed(v, unit)}</div><div class="sb">{sub_text}</div></div>')
-    fin_text = ("코인은 해당 없음" if coin else "연동 꺼짐" if not use_fin else "재무 자료 없음" if fin_score is None
-                else f"재무 점수 {fin_score * 100:+.0f}점 · 1개월 예상에 포함됨")
-    st.markdown('<div class="kpis">'
-                + kpi("1일 예상", result["day"], f'{esc(money(tb["중심"][1], cur))}<br>80% 범위 '
-                      f'{esc(money(tb["하단80"][1], cur))} ~ {esc(money(tb["상단80"][1], cur))}')
-                + kpi("1주 예상", result["week"], f'{esc(money(tb["중심"][week], cur))}<br>80% 범위 '
-                      f'{esc(money(tb["하단80"][week], cur))} ~ {esc(money(tb["상단80"][week], cur))}')
-                + kpi("1개월 예상", result["month"], f'{esc(money(tb["중심"][month], cur))}<br>80% 범위 '
-                      f'{esc(money(tb["하단80"][month], cur))} ~ {esc(money(tb["상단80"][month], cur))}')
-                + kpi("재무 보정", result["fin"], fin_text, "", "%p") + "</div>", unsafe_allow_html=True)
+    def quote_card(value, text):
+        st.markdown(f'<div class="card quote"><div class="nm">{esc(name)} · {esc(ticker)}</div>'
+                    f'<div class="px">{esc(money(value, cur))}</div><div class="nm">{text}</div></div>', unsafe_allow_html=True)
 
-    if coin and close is not None and len(close) < 60:
-        st.warning(f"상장한 지 얼마 안 돼 자료가 {len(close)}일치뿐입니다. 예상과 범위를 특히 믿기 어렵습니다.")
-    dates = [start] + list(pd.date_range(start + pd.Timedelta(days=1), periods=month, freq="D" if coin else "B"))
-    st.subheader("예측과 신뢰구간", anchor=False)
-    show_chart(forecast_chart(close, tb, dates, cur), "forecast")
-    st.caption("범위는 최근 변동성이 이어진다고 가정한 계산입니다. "
-               + ("코인은 주식보다 훨씬 크게 움직여 범위를 벗어나는 일이 잦습니다." if coin
-                  else "실제 주가가 벗어날 수 있고, 휴장일은 반영하지 않습니다."))
-    st.subheader("무엇이 움직였나", anchor=False)
-    show_chart(contribution_chart(result["parts"]), "contrib")
-    st.caption("1개월 중심값을 각 변수가 몇 %p 움직였는지입니다. 복리 때문에 합이 1개월 예상과 조금 다를 수 있습니다.")
-    st.subheader("과거에는 얼마나 맞았나", anchor=False)
-    try:
-        with st.spinner("지난 자료로 적중률을 재는 중"):
-            past, past_scores = load_score_history(ticker, "^KS11" if korean else "^GSPC")
-        tested = backtest(past, past_scores, weights, [("1일", 1), ("1주", week), ("1개월", month)], month)
-    except Exception:
-        tested = None
-    if tested:
-        body = "".join(f'<tr><td>{t["name"]}<span class="why">{verdict(t)}</span></td><td>{t["hit"]:.0f}%</td>'
-                       f'<td>{t["up"]:.0f}%</td><td>{t["band"]:.0f}%</td><td>{t["miss"]:.1f}%</td></tr>' for t in tested)
-        st.markdown('<div class="card"><table class="hits"><tr><th>기간</th><th>방향<br>적중</th><th>오른<br>비율</th>'
-                    f'<th>범위<br>적중</th><th>평균<br>오차</th></tr>{body}</table></div>', unsafe_allow_html=True)
-        st.caption(f"{past.index[0]:%Y-%m}부터 {past.index[-1]:%Y-%m}까지 날마다 지금 가중치로 예측했다고 치고 실제와 견준 결과입니다. "
-                   "뉴스·재무·거시 버튼은 과거 자료가 없어 뺐습니다. 방향 적중은 50%가 동전 던지기이고, "
-                   "오른 비율은 실제로 오른 날의 비율입니다. 범위 적중은 80%에 가까울수록 좋습니다. 과거에 맞았다고 앞으로도 맞는 것은 아닙니다.")
-    elif tested is None:
-        st.info("과거 자료를 받지 못해 적중률을 재지 못했습니다. 잠시 뒤 다시 열어 보세요.")
+    @st.fragment(run_every=10)
+    def live_quote():
+        """이 칸만 10초마다 다시 그린다. 입력 중인 칸이나 보던 위치는 그대로 남는다."""
+        try:
+            now, prev, at = upbit_now(ticker[:-4])
+            move = (now / prev - 1) * 100
+            quote_card(now, f'<span class="{tone(move)}">{signed(move)}</span> · 오전 9시 대비<br>'
+                            f'{at:%m/%d %H:%M:%S} 기준(한국시간) · 업비트 · 10초마다 자동')
+        except Exception:                             # 잠깐 막히면 마지막 시세를 두고 다음 차례에 다시 묻는다
+            quote_card(price, sub + "<br>자동 새로고침이 잠시 안 됩니다.")
+
+    if price_source == "업비트" and not manual.get("price"):
+        live_quote()
+        st.caption("위 시세만 10초마다 바뀝니다. 신호·차트·손절가는 '시세 새로고침'을 누르면 새 가격으로 다시 계산합니다.")
     else:
-        st.info("과거 자료가 짧거나 가중치가 모두 0이라 적중률을 잴 수 없습니다.")
-    with st.expander("숫자로 보기 · 계산 방법"):
-        st.dataframe(pd.DataFrame([{"변수": FACTORS[k], "점수(-100~100)": round(scores[k] * 100) if scores.get(k)
-                                    is not None else None, "가중치": weights[k],
-                                    "기여(%p)": round(result["parts"][FACTORS[k]], 2)} for k in FACTORS]),
-                     hide_index=True, width="stretch")
-        if fx_beta is not None:
-            st.write(f"환율이 1% 오를 때 이 종목은 평균 {fx_beta:+.2f}% 움직였고, 최근 20일 환율 변화는 {fx_change:+.2f}%입니다.")
-        if tech_detail:
-            st.write(" · ".join(f"{k} {v:,.4g}" for k, v in tech_detail.items()))
-        st.write(f"하루 변동성 {vol * 100:.2f}%. 종합 점수가 +100이면 1개월 변동성의 {TILT}배만큼 중심이 오르도록 정했습니다. "
-                 "이 배수와 표준형 가중치는 과거 자료로 학습한 값이 아니라 정해 둔 가정입니다.")
+        quote_card(price, sub)
+    if st.button("시세 새로고침", width="stretch"):
+        load_prices.clear(ticker)                     # 60초가 안 지났어도 새 가격을 받는다
+        load_candles.clear(ticker)
+        st.rerun()
+
+    # ── 살지 말지 ──
+    gap = stop_gap(vol)
+    ahead = outlook(market, signal, price, vol)
+    reasons = []
+    if not coin:
+        if fin_score is None:
+            reasons.append(("flat", "재무", "재무제표 연동이 꺼져 있어 판단하지 않습니다." if not use_fin else "재무 자료가 없어 판단하지 않습니다."))
+        else:
+            ranked = sorted(fin_parts, key=fin_parts.get, reverse=True)
+            good = [k for k in ranked if fin_parts[k] > 0.2][:2]
+            bad = [k for k in ranked[::-1] if fin_parts[k] < -0.2][:2]
+            word = "좋은 편" if fin_score >= 0.2 else "나쁜 편" if fin_score <= -0.2 else "보통"
+
+            def listed(keys):
+                return ", ".join(f"{k} {ratios[k]:,.1f}{'배' if k in ('PER', 'PBR') else '%'}" for k in keys)
+            detail = " / ".join(t for t in (f"좋은 점: {listed(good)}" if good else "", f"약한 점: {listed(bad)}" if bad else "") if t)
+            reasons.append(("up" if fin_score >= 0.2 else "down" if fin_score <= -0.2 else "flat", "재무",
+                            f"{word} ({fin_score * 100:+.0f}점). {detail}"))
+    if chart:
+        trend = "오르는 중" if chart["up"] else "내리는 중" if chart["down"] else "뚜렷하지 않음"
+        half = f" (6개월 동안 {chart['half'] * 100:+.0f}%)" if chart["half"] is not None else ""
+        reasons.append(("up" if chart["up"] else "down" if chart["down"] else "flat", "추세", trend + half))
+        reasons.append(("up" if len(chart["over"]) >= 2 else "flat", "과매도",
+                        f"신호 {len(chart['over'])}개. " + ", ".join(chart["over"]) if chart["over"] else "많이 떨어진 상태가 아닙니다."))
+    said = {"buy": "살 근거가 있습니다. 아래 손절가를 먼저 정하세요.", "wait": "지금 살 근거가 뚜렷하지 않습니다.",
+            "avoid": "재무가 약한 회사입니다. 새로 사지 않는 쪽입니다.",
+            "none": "코인은 통하는 규칙을 찾지 못해 신호를 내지 않습니다." if coin else "자료가 모자라 신호를 내지 않습니다."}[signal]
+    last = ahead[-1]
+    if signal == "none":
+        proof = f"과거 기록으로 본 3개월 뒤 상승 확률은 {last['base']}%, 하락 확률은 {100 - last['base']}%입니다."
+    else:
+        proof = (f"3개월 뒤 <b>상승 확률 {last['up']}%, 하락 확률 {100 - last['up']}%</b>. 과거에 같은 신호가 나온 종목 100개 중 {last['up']}개꼴로 "
+                 f"올랐다는 뜻입니다. 아무 때나 사면 상승 확률이 {last['base']}%입니다. "
+                 "차이가 작아 우연일 수 있습니다.")
+    rows = "".join(f'<li><span class="{c}">●</span> <b>{k}</b> {esc(t)}</li>' for c, k, t in reasons)
+    st.markdown(f'<div class="card verdict {signal}"><div class="lb">지금 신호</div><div class="sg">{SIGNALS[signal]}</div>'
+                f'<div class="say">{said}</div><ul>{rows}</ul><div class="proof">{proof}</div></div>', unsafe_allow_html=True)
+    side = [f"뉴스 {news_score * 100:+.0f}점" if news_score is not None else "",
+            f"시장 {scores['regime'] * 100:+.0f}점" if scores.get("regime") is not None else ""]
+    if any(side):
+        st.caption("참고: " + ", ".join(t for t in side if t) + ". 과거에 도움이 되지 않았거나 확인하지 못해 신호에는 넣지 않습니다.")
+
+    # ── 캔들 차트 ──
+    st.subheader("차트", anchor=False)
+    found = []
+    if candles is not None:
+        unit = st.segmented_control("봉", ["일봉", "주봉", "월봉"], default="일봉", key="unit", width="stretch",
+                                    label_visibility="collapsed") or "일봉"
+        bars = {"주봉": 78, "월봉": 60}.get(unit)
+        if unit == "일봉":
+            span = st.segmented_control("기간", ["3개월", "6개월", "1년"], default="3개월", key="span", width="stretch",
+                                        label_visibility="collapsed") or "3개월"
+            bars = {"3개월": 60, "6개월": 120, "1년": 245}[span]
+        found = find_patterns(candles)
+        lines = [(found[0]["level"], "돌파선", "#e5e7eb")] if found and unit == "일봉" else []
+        show_chart(candle_chart(candles, unit, bars, cur, lines), "candles")
+        st.caption("빨강은 오른 봉(양봉), 파랑은 내린 봉(음봉)입니다. 봉을 누르면 시가·고가·저가·종가가 나옵니다."
+                   + (" 마지막 봉은 아직 끝나지 않아 신호가 바뀔 수 있습니다." if bar_open(market, candles.index[-1]) else ""))
+    else:
+        st.info("차트를 받지 못했습니다.")
+
+    # ── 손절가와 기간별 예상 ──
+    st.subheader("손절가와 기간별 예상 주가", anchor=False)
+    st.markdown(f'<div class="card stop"><div class="lb">지금 산다면 손절가</div><div class="sg down">{esc(money(price * (1 - gap), cur))}</div>'
+                f'<div class="say">지금보다 {gap * 100:.0f}% 아래. 이 가격에 닿으면 팔기로 미리 정하는 선입니다.</div></div>', unsafe_allow_html=True)
+    body = "".join(f'<tr><td>{q["name"]}</td><td><span class="pr up">상승 확률 {q["up"]}%</span><span class="pr down">하락 확률 {100 - q["up"]}%</span></td>'
+                   f'<td>{esc(money(q["mid"], cur))}</td><td>{esc(money(q["low"], cur))}</td></tr>' for q in ahead)
+    st.markdown('<div class="card"><table class="hits odds"><tr><th>기간</th><th>확률</th><th>예상<br>주가</th>'
+                f'<th>나쁠 때<br>주가</th></tr>{body}</table></div>', unsafe_allow_html=True)
+    st.caption(("코인 10종" if coin else "규칙을 만들 때 안 본 종목") + "의 과거 움직임을 이 종목이 흔들리는 폭에 맞춘 값입니다. "
+               "확률은 오르거나 내릴 가능성이지 오르는 폭이 아닙니다. 값이 그대로인 경우는 하락에 넣었습니다. 예상 주가는 가운데 값이고, 나쁠 때 주가는 열 번 중 한 번쯤 그보다 더 내려간 가격입니다. "
+               "손절은 수익을 늘리지 않고 큰 손실을 막는 용도입니다.")
+
+    # ── 내 상황 ──
+    st.subheader("내 상황에 맞춰 보기", anchor=False)
+    with st.container(border=True, key="mine"):
+        bought = st.number_input(f"산 가격 ({'원' if cur == 'KRW' else '달러' if cur == 'USD' else cur}, 안 샀으면 비워 두세요)", min_value=0.0, value=None,
+                                 key=f"bought_{ticker}", placeholder="예: " + f"{price:,.{decimals(price, cur)}f}",
+                                 format=f"%.{decimals(price, cur)}f")
+        budget = st.number_input("넣을 돈 (원)", min_value=0, value=None, step=100000, key="budget", placeholder="예: 1000000")
+        limit = st.number_input("잃어도 버틸 수 있는 돈 (원)", min_value=0, value=None, step=10000, key="limit", placeholder="예: 100000")
+        notes = []
+        if bought:
+            line, gain = bought * (1 - gap), (price / bought - 1) * 100
+            notes.append(f'지금 <b class="{tone(gain)}">{gain:+.1f}%</b>입니다. 산 가격 기준 손절가는 <b>{esc(money(line, cur))}</b>이고, '
+                         + ("<b class='warn'>이미 손절가 아래입니다.</b> 팔지 계속 가져갈지 지금 정하세요." if price <= line
+                            else f"여기서 {(1 - line / price) * 100:.0f}% 더 내리면 닿습니다."))
+        if limit:
+            notes.append(f"손절가에서 팔면 넣은 돈의 약 {gap * 100:.0f}%를 잃습니다. 버틸 수 있는 돈에 맞추면 "
+                         f"<b>최대 {limit / gap:,.0f}원</b>까지입니다.")
+        if budget:
+            loss = budget * gap
+            won = price if cur == "KRW" else price * float(fx.iloc[-1]) if cur == "USD" and fx is not None else None
+            count = "" if coin or not won else (f" 약 {budget / won:,.0f}주를 살 수 있습니다." if budget >= won else " 한 주 값보다 적습니다.")
+            notes.append(f"{budget:,.0f}원을 넣으면 손절가에서 약 <b>{loss:,.0f}원</b>을 잃습니다.{count}"
+                         + (" <b class='warn'>버틸 수 있는 돈보다 큽니다.</b>" if limit and loss > limit else ""))
+        if notes:
+            st.markdown('<div class="notes">' + "".join(f"<p>{t}</p>" for t in notes) + "</div>", unsafe_allow_html=True)
+        st.caption("넣은 숫자는 저장하지 않습니다. 앱을 새로 열면 사라집니다. 갑자기 크게 내리면 손절가보다 낮은 값에 팔릴 수 있습니다.")
+
+    # ── 패턴 ──
+    st.subheader("차트 패턴", anchor=False)
+    for p in found[:4]:
+        if p["done"]:
+            checks = [("앞의 상승 추세", p["trend"] > 0.1), (f"거래량 {p['volume']:.1f}배", p["volume"] >= 1.5),
+                      ("종가로 돌파", p["held"] and not (p["last"] and bar_open(market, p["when"])))]
+            state = f'{p["when"]:%m/%d} 돌파' + ("" if p["held"] else ", 다시 내려옴")
+            tail = " · ".join(f'{k} <span class="{"up" if ok else "flat"}">{"확인" if ok else "아님"}</span>' for k, ok in checks)
+        else:
+            state = "만들어지는 중"
+            tail = f'종가가 {esc(money(p["level"], cur))}을 넘고 거래량이 평소의 1.5배를 넘는지 보세요.'
+        st.markdown(f'<div class="card pat"><b>{p["name"]}</b> <span class="tag">{state}</span><br>{PATTERNS[p["name"]]}<br>'
+                    f'돌파선 {esc(money(p["level"], cur))} · 모양이 깨지는 가격 {esc(money(p["invalid"], cur))}<br>{tail}</div>', unsafe_allow_html=True)
+    if not found:
+        st.info("지금은 여덟 가지 패턴 가운데 보이는 것이 없습니다.")
+    st.caption("과거 자료로 재 보니 모양만으로는 평소보다 더 자주 오르지 않았습니다. 그래서 신호에는 넣지 않고 참고로만 보여 줍니다.")
+
+    # ── 성적표 ──
+    st.subheader("신호 성적표", anchor=False)
+    try:
+        log_all = load_records()
+    except Exception:
+        log_all = None
+    if log_all is None:
+        st.info("성적표를 받지 못했습니다. 잠시 뒤 다시 열어 보세요.")
+    elif log_all.empty:
+        st.info("아직 쌓인 기록이 없습니다. 자동 채점을 켜면 다음 거래일부터 1일 성적이 나오고, 3개월 성적은 3개월 뒤에 나옵니다.")
+    else:
+        where = st.segmented_control("시장", ["국내", "미국"], default="미국" if market == "U" else "국내", key=f"where_{market}",
+                                     width="stretch", label_visibility="collapsed") or "국내"
+        part = log_all[log_all["market"] == ("K" if where == "국내" else "U")]
+
+        def cell(rows_, col):
+            v = rows_[col].dropna()
+            return f'{(v > 0).mean() * 100:.0f}%<span class="why">{len(v):,}건</span>' if len(v) else '-<span class="why">대기</span>'
+        groups = [(SIGNALS[k], part[part["signal"] == k]) for k in ("buy", "wait", "avoid")] + [("전체", part)]
+        body = "".join(f"<tr><td>{n}</td>" + "".join(f"<td>{cell(g, f'r{i}')}</td>" for i in range(4)) + "</tr>"
+                       for n, g in groups if len(g))
+        st.markdown('<div class="card"><table class="hits"><tr><th>신호</th><th>1일</th><th>1주</th><th>1개월</th><th>3개월</th></tr>'
+                    f'{body}</table></div>', unsafe_allow_html=True)
+        st.caption(f"{log_all['date'].min()}부터 날마다 정해 둔 {log_all['ticker'].nunique()}종목의 신호를 적고, 신호 뒤에 실제로 오른 비율을 채점한 결과입니다. "
+                   "'살 만함'이 '전체'보다 꾸준히 높아야 쓸모가 있습니다. 같은 종목이 날마다 들어가 건수만큼 확실하지는 않습니다.")
 else:
     st.error("주가를 받지 못해 계산할 수 없습니다. 잠시 뒤 다시 불러오거나, 아래 '직접 입력'에 현재가와 변동성을 넣어 주세요."
              + (" 상장한 지 10일이 안 된 코인은 자료가 모자라 계산되지 않습니다." if coin else ""))
 
 # ───────────────────────── 12. 화면: 하단 탭 ─────────────────────────
-tab_fin, tab_news, tab_log, tab_manual = st.tabs(["재무 상세", "뉴스 감성", "실행 기록", "직접 입력"])
+tab_fin, tab_news, tab_model, tab_log, tab_manual = st.tabs(["재무", "뉴스", "내 모델", "기록", "직접 입력"])
 
 with tab_fin:
     if coin:
@@ -1213,11 +1310,95 @@ with tab_news:
                 f'<span style="color:{MUTED};font-size:.8rem">{meta}</span><br>{title}</div>',
                 unsafe_allow_html=True)
 
+with tab_model:
+    st.caption("가중치를 직접 바꿔 보는 실험용입니다. 위의 신호와 손절가에는 영향을 주지 않습니다.")
+    mode = st.segmented_control("모델", ["표준형", "나만의 모델"], default=None if "mode" in ss else "표준형",
+                                key="mode", width="stretch") or "표준형"
+    st.caption("빠른 프리셋 (누르면 나만의 모델에 채워집니다)")
+    for row in (list(PRESETS)[:2], list(PRESETS)[2:]):
+        with st.container(horizontal=True):
+            for p in row:
+                st.button(p, key="preset_" + p, on_click=apply_preset, args=(p,), width="stretch")
+    if mode == "나만의 모델":
+        with st.container(border=True, key="weights"):
+            for k, label in FACTORS.items():
+                st.slider(label, 0, 100, step=5, key="w_" + k)
+            st.caption("합이 100이 아니어도 됩니다. 비율로 바꿔 계산합니다.")
+        weights = {k: ss["w_" + k] for k in FACTORS}
+        if not sum(weights.values()):
+            st.info("슬라이더가 모두 0이라 다섯 변수는 반영되지 않습니다.")
+    else:
+        weights = STANDARD
+        st.caption("표준형 가중치: " + " · ".join(f"{FACTORS[k]} {v}" for k, v in STANDARD.items()))
+
+    macro_name = st.segmented_control("거시 환경", list(MACRO), default="중립", key="macro", width="stretch") or "중립"
+    result = simulate(price, vol, scores, weights, MACRO[macro_name], fin_score, week, month) if price and vol else None
+    if result and coin:
+        result["parts"].pop("재무 보정")
+    if result:
+        tb = result["table"]
+
+        def kpi(label, v, sub_text, cls="", unit="%"):
+            return (f'<div class="card {cls}"><div class="lb">{label}</div>'
+                    f'<div class="vl {tone(v)}">{signed(v, unit)}</div><div class="sb">{sub_text}</div></div>')
+        fin_text = ("코인은 해당 없음" if coin else "연동 꺼짐" if not use_fin else "재무 자료 없음" if fin_score is None
+                    else f"재무 점수 {fin_score * 100:+.0f}점 · 1개월 예상에 포함됨")
+        st.markdown('<div class="kpis">'
+                    + kpi("1일 예상", result["day"], f'{esc(money(tb["중심"][1], cur))}<br>80% 범위 '
+                          f'{esc(money(tb["하단80"][1], cur))} ~ {esc(money(tb["상단80"][1], cur))}')
+                    + kpi("1주 예상", result["week"], f'{esc(money(tb["중심"][week], cur))}<br>80% 범위 '
+                          f'{esc(money(tb["하단80"][week], cur))} ~ {esc(money(tb["상단80"][week], cur))}')
+                    + kpi("1개월 예상", result["month"], f'{esc(money(tb["중심"][month], cur))}<br>80% 범위 '
+                          f'{esc(money(tb["하단80"][month], cur))} ~ {esc(money(tb["상단80"][month], cur))}')
+                    + kpi("재무 보정", result["fin"], fin_text, "", "%p") + "</div>", unsafe_allow_html=True)
+
+        if coin and close is not None and len(close) < 60:
+            st.warning(f"상장한 지 얼마 안 돼 자료가 {len(close)}일치뿐입니다. 예상과 범위를 특히 믿기 어렵습니다.")
+        dates = [start] + list(pd.date_range(start + pd.Timedelta(days=1), periods=month, freq="D" if coin else "B"))
+        st.subheader("예측과 신뢰구간", anchor=False)
+        show_chart(forecast_chart(close, tb, dates, cur), "forecast")
+        st.caption("범위는 최근 변동성이 이어진다고 가정한 계산입니다. "
+                   + ("코인은 주식보다 훨씬 크게 움직여 범위를 벗어나는 일이 잦습니다." if coin
+                      else "실제 주가가 벗어날 수 있고, 휴장일은 반영하지 않습니다."))
+        st.subheader("무엇이 움직였나", anchor=False)
+        show_chart(contribution_chart(result["parts"]), "contrib")
+        st.caption("1개월 중심값을 각 변수가 몇 %p 움직였는지입니다. 복리 때문에 합이 1개월 예상과 조금 다를 수 있습니다.")
+        st.subheader("과거에는 얼마나 맞았나", anchor=False)
+        try:
+            with st.spinner("지난 자료로 적중률을 재는 중"):
+                past, past_scores = load_score_history(ticker, "^KS11" if korean else "^GSPC")
+            tested = backtest(past, past_scores, weights, [("1일", 1), ("1주", week), ("1개월", month)], month)
+        except Exception:
+            tested = None
+        if tested:
+            body = "".join(f'<tr><td>{t["name"]}<span class="why">{verdict(t)}</span></td><td>{t["hit"]:.0f}%</td>'
+                           f'<td>{t["up"]:.0f}%</td><td>{t["band"]:.0f}%</td><td>{t["miss"]:.1f}%</td></tr>' for t in tested)
+            st.markdown('<div class="card"><table class="hits"><tr><th>기간</th><th>방향<br>적중</th><th>오른<br>비율</th>'
+                        f'<th>범위<br>적중</th><th>평균<br>오차</th></tr>{body}</table></div>', unsafe_allow_html=True)
+            st.caption(f"{past.index[0]:%Y-%m}부터 {past.index[-1]:%Y-%m}까지 날마다 지금 가중치로 예측했다고 치고 실제와 견준 결과입니다. "
+                       "뉴스·재무·거시 버튼은 과거 자료가 없어 뺐습니다. 방향 적중은 50%가 동전 던지기이고, "
+                       "오른 비율은 실제로 오른 날의 비율입니다. 범위 적중은 80%에 가까울수록 좋습니다. 과거에 맞았다고 앞으로도 맞는 것은 아닙니다.")
+        elif tested is None:
+            st.info("과거 자료를 받지 못해 적중률을 재지 못했습니다. 잠시 뒤 다시 열어 보세요.")
+        else:
+            st.info("과거 자료가 짧거나 가중치가 모두 0이라 적중률을 잴 수 없습니다.")
+        with st.expander("숫자로 보기 · 계산 방법"):
+            st.dataframe(pd.DataFrame([{"변수": FACTORS[k], "점수(-100~100)": round(scores[k] * 100) if scores.get(k)
+                                        is not None else None, "가중치": weights[k],
+                                        "기여(%p)": round(result["parts"][FACTORS[k]], 2)} for k in FACTORS]),
+                         hide_index=True, width="stretch")
+            if fx_beta is not None:
+                st.write(f"환율이 1% 오를 때 이 종목은 평균 {fx_beta:+.2f}% 움직였고, 최근 20일 환율 변화는 {fx_change:+.2f}%입니다.")
+            if tech_detail:
+                st.write(" · ".join(f"{k} {v:,.4g}" for k, v in tech_detail.items()))
+            st.write(f"하루 변동성 {vol * 100:.2f}%. 종합 점수가 +100이면 1개월 변동성의 {TILT}배만큼 중심이 오르도록 정했습니다. "
+                     "이 배수와 표준형 가중치는 과거 자료로 학습한 값이 아니라 정해 둔 가정입니다.")
+
 with tab_log:
     if result and st.button("지금 결과 기록하기", type="primary", width="stretch"):
         digits = max(2, decimals(price, cur))
         ss["log"].append({
-            "시각": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"), "종목": name, "티커": ticker, "모델": mode,
+            "시각": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"), "종목": name, "티커": ticker, "신호": SIGNALS[signal], "손절가": round(price * (1 - gap), digits), "모델": mode,
             "거시 환경": macro_name, "재무 연동": "ON" if use_fin else "OFF", "현재가": round(price, digits), "통화": cur,
             "1일 예상(%)": round(result["day"], 2), "1주 예상(%)": round(result["week"], 2), "1개월 예상(%)": round(result["month"], 2),
             "재무 보정(%p)": round(result["fin"], 2), "1개월 하단80": round(float(tb["하단80"][month]), digits),

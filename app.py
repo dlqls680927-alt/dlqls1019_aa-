@@ -896,7 +896,8 @@ def candle_chart(d, unit, bars, cur, lines=()):
                            xanchor="left" if at < len(d) * 0.25 else "right" if at > len(d) * 0.75 else "center",
                            arrowcolor=MUTED, arrowwidth=1, arrowhead=0, font=dict(color=INK, size=11), row=1, col=1)
     fig.update_layout(xaxis_rangeslider_visible=False, bargap=0.25, hovermode="x")
-    fig.update_xaxes(type="category", nticks=5, tickangle=0, showspikes=True, spikemode="across", spikethickness=1,
+    step = max(1, math.ceil(len(x) / 3))              # 마지막 봉부터 거꾸로 세어 마지막 날짜가 항상 적히게 한다
+    fig.update_xaxes(type="category", tickvals=x[::-1][::step][::-1], tickangle=0, showspikes=True, spikemode="across", spikethickness=1,
                      spikecolor=MUTED, spikedash="dot")
     fig.update_yaxes(side="right", tickformat=fmt, range=[lo, hi], row=1, col=1)
     fig.update_yaxes(side="right", showticklabels=False, showgrid=False, row=2, col=1)
